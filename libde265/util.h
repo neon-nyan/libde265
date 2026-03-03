@@ -66,7 +66,7 @@
 
 // C++11 specific features
 #if defined(_MSC_VER) || (!__clang__ && __GNUC__ && GCC_VERSION < 40600)
-#define FOR_LOOP(type, var, list)   for each (type var in list)
+#define FOR_LOOP(type, var, list)   for (type var : list)
 #undef FOR_LOOP_AUTO_SUPPORT
 #else
 #define FOR_LOOP(type, var, list)   for (type var : list)

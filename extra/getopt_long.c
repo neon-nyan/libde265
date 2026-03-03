@@ -47,7 +47,7 @@ extern char *optarg;	/* argument associated with option */
 #define _DIAGASSERT(x) assert(x)
 
 static char * __progname __P((char *));
-int getopt_internal __P((int, char * const *, const char *));
+int getopt_internal __P((int, char **, const char *));
 
 static char *
 __progname(char * nargv0)
