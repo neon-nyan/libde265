@@ -10,7 +10,9 @@ set (libde265_sources
   decctx.cc
   dpb.cc
   fallback-dct.cc
-  fallback-motion.cc 
+  fallback-deblk.cc
+  fallback-intrapred.cc
+  fallback-motion.cc
   fallback.cc
   image-io.cc
   image.cc
@@ -47,6 +49,7 @@ set (libde265_headers
   decctx.h
   dpb.h
   fallback-dct.h
+  fallback-intrapred.h
   fallback-motion.h
   fallback.h
   image-io.h
@@ -87,6 +90,13 @@ endif()
 
 add_definitions(-DLIBDE265_EXPORTS)
 
+# With hidden default visibility, LIBDE265_API must expand to
+# visibility("default") so the public C API stays exported. de265.h gates that
+# on HAVE_VISIBILITY (see the symbol-visibility block in the top CMakeLists).
+if(DE265_REDUCED_VISIBILITY)
+  add_definitions(-DHAVE_VISIBILITY)
+endif()
+
 if (ENABLE_ENCODER)
   add_subdirectory (encoder)
   list(APPEND libde265_sources en265.cc)
@@ -94,42 +104,28 @@ if (ENABLE_ENCODER)
   list(APPEND libde265_public_headers en265.h)
 endif()
 
-check_c_source_compiles(
-  "#if !defined(__x86_64) && !defined(__i386__) \
-  && !defined(_M_IX86) && !defined(_M_AMD64) \
-  || defined(_M_ARM64EC) || defined(_ARM64EC_)
-  #error not x86
-  #endif
-  int main(){return 0;}"
-  HAVE_X86)
-
 if(HAVE_X86)
-  if (MSVC)
-    set(SUPPORTS_SSE2 1)
-    set(SUPPORTS_SSSE3 1)
-    set(SUPPORTS_SSE4_1 1)
-  else (MSVC)
-    check_c_compiler_flag(-msse2 SUPPORTS_SSE2)
-    check_c_compiler_flag(-mssse3 SUPPORTS_SSSE3)
-    check_c_compiler_flag(-msse4.1 SUPPORTS_SSE4_1)
-  endif (MSVC)
-
-  if(SUPPORTS_SSE4_1)
-    add_definitions(-DHAVE_SSE4_1)
-  endif()
   if(SUPPORTS_SSE4_1 OR (SUPPORTS_SSE2 AND SUPPORTS_SSSE3))
     add_subdirectory (x86)
   endif()
 endif()
 
-add_library(de265 ${libde265_sources} ${libde265_public_headers} ${ENCODER_OBJECTS} ${X86_OBJECTS})
-target_include_directories(de265 PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+if(HAVE_ARM32)
+  add_subdirectory (arm32)
+endif()
 
-write_basic_package_version_file(libde265ConfigVersion.cmake COMPATIBILITY ExactVersion)
+add_library(de265 ${libde265_sources} ${libde265_public_headers} ${ENCODER_OBJECTS} ${X86_OBJECTS} ${ARM32_OBJECTS})
+target_include_directories(de265 PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(de265 PRIVATE Threads::Threads)
+if(UNIX)
+  target_link_libraries(de265 PRIVATE m)
+endif()
+
+write_basic_package_version_file(libde265-config-version.cmake COMPATIBILITY ExactVersion)
 
 # --- debug output
 
-set(LOG_LEVELS error info debug trace)
+set(LOG_LEVELS none error info debug trace)
 set(DE265_LOG_LEVEL "error" CACHE STRING "Log level (${LOG_LEVELS})")
 
 set_property(CACHE DE265_LOG_LEVEL PROPERTY STRINGS ${LOG_LEVELS})
@@ -137,7 +133,10 @@ if (NOT DE265_LOG_LEVEL IN_LIST LOG_LEVELS)
     message(FATAL_ERROR "DE265_LOG_LEVEL has to be one of: ${LOG_LEVELS}")
 endif ()
 
-if (DE265_LOG_LEVEL MATCHES "error")
+if (DE265_LOG_LEVEL STREQUAL "none")
+    # No logging compiled in — all logerror/loginfo/etc. calls become no-op
+    # macros via the #else branches in libde265/util.h.
+elseif (DE265_LOG_LEVEL MATCHES "error")
     target_compile_definitions(de265 PRIVATE DE265_LOG_ERROR)
 elseif (DE265_LOG_LEVEL MATCHES "info")
     target_compile_definitions(de265 PRIVATE DE265_LOG_ERROR DE265_LOG_INFO)
@@ -147,6 +146,11 @@ elseif (DE265_LOG_LEVEL MATCHES "trace")
     target_compile_definitions(de265 PRIVATE DE265_LOG_ERROR DE265_LOG_INFO DE265_LOG_DEBUG DE265_LOG_TRACE)
 endif()
 
+
+set_target_properties(de265 PROPERTIES
+  VERSION "${DE265_LIBRARY_VERSION}"
+  SOVERSION "${DE265_SOVERSION}"
+)
 
 if (WIN32)
     set_target_properties(de265 PROPERTIES PREFIX "lib")
@@ -168,7 +172,7 @@ if (BUILD_FRAMEWORK)
     MACOSX_RPATH TRUE)
 endif()
 
-install(TARGETS de265 EXPORT libde265Config
+install(TARGETS de265 EXPORT libde265-config
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -178,9 +182,9 @@ install(TARGETS de265 EXPORT libde265Config
 )
 
 install(FILES ${libde265_public_headers} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libde265)
-install(EXPORT libde265Config DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/libde265")
+install(EXPORT libde265-config DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/libde265")
 
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libde265ConfigVersion.cmake DESTINATION
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libde265-config-version.cmake DESTINATION
     "${CMAKE_INSTALL_LIBDIR}/cmake/libde265")
 
 
@@ -199,6 +203,5 @@ else()
     set(includedir "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
 endif()
 
-set(VERSION ${PROJECT_VERSION}) # so that the replacement in libde265.pc will work with both autotools and CMake
 configure_file(../libde265.pc.in ${CMAKE_CURRENT_BINARY_DIR}/libde265.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libde265.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)

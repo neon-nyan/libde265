@@ -31,7 +31,7 @@ class decoder_context;
 
 class decoded_picture_buffer {
 public:
-  decoded_picture_buffer();
+  decoded_picture_buffer() = default;
   ~decoded_picture_buffer();
 
   void set_max_size_of_DPB(uint8_t n)  { max_images_in_DPB=n; }
@@ -57,12 +57,12 @@ public:
   /* Raw access to the images. */
 
   /* */ de265_image* get_image(uint16_t index)       {
-    if (index>=dpb.size()) return NULL;
+    if (index>=dpb.size()) return nullptr;
     return dpb[index];
   }
 
   const de265_image* get_image(uint16_t index) const {
-    if (index>=dpb.size()) return NULL;
+    if (index>=dpb.size()) return nullptr;
     return dpb[index];
   }
 
@@ -104,17 +104,18 @@ public:
   void log_dpb_queues() const;
 
 private:
-  uint8_t max_images_in_DPB;
-  uint8_t norm_images_in_DPB;
+  static const int DPB_DEFAULT_MAX_IMAGES = 30;
+
+  uint8_t max_images_in_DPB = DPB_DEFAULT_MAX_IMAGES;
+  uint8_t norm_images_in_DPB = DPB_DEFAULT_MAX_IMAGES;
 
   std::vector<struct de265_image*> dpb; // decoded picture buffer
 
   std::vector<struct de265_image*> reorder_output_queue;
   std::deque<struct de265_image*>  image_output_queue;
 
-private:
-  decoded_picture_buffer(const decoded_picture_buffer&); // no copy
-  decoded_picture_buffer& operator=(const decoded_picture_buffer&); // no copy
+  decoded_picture_buffer(const decoded_picture_buffer&) = delete;
+  decoded_picture_buffer& operator=(const decoded_picture_buffer&) = delete;
 };
 
 #endif

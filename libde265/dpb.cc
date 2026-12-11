@@ -24,16 +24,6 @@
 #include <assert.h>
 
 
-#define DPB_DEFAULT_MAX_IMAGES  30
-
-
-decoded_picture_buffer::decoded_picture_buffer()
-{
-  max_images_in_DPB  = DPB_DEFAULT_MAX_IMAGES;
-  norm_images_in_DPB = DPB_DEFAULT_MAX_IMAGES;
-}
-
-
 decoded_picture_buffer::~decoded_picture_buffer()
 {
   for (size_t i=0;i<dpb.size();i++)
@@ -246,6 +236,7 @@ int decoded_picture_buffer::new_image(std::shared_ptr<const seq_parameter_set> s
 
     free_image_buffer_idx = static_cast<uint8_t>(dpb_size);
     dpb.push_back(new de265_image);
+    err = DE265_OK;
   }
 
 
@@ -260,6 +251,14 @@ int decoded_picture_buffer::new_image(std::shared_ptr<const seq_parameter_set> s
   int w = sps->pic_width_in_luma_samples;
   int h = sps->pic_height_in_luma_samples;
 
+  // --- enforce maximum image size before allocating the image buffer ---
+
+  uint32_t max_image_size_pixels = decctx->param_security_limits.max_image_size_pixels;
+  if (max_image_size_pixels != 0 &&
+      (uint64_t)w * h > max_image_size_pixels) {
+    return -DE265_ERROR_IMAGE_SIZE_EXCEEDS_SECURITY_LIMIT;
+  }
+
   enum de265_chroma chroma;
   switch (sps->chroma_format_idc) {
   case 0: chroma = de265_chroma_mono; break;
@@ -269,7 +268,7 @@ int decoded_picture_buffer::new_image(std::shared_ptr<const seq_parameter_set> s
   default: chroma = de265_chroma_420; assert(0); break; // should never happen
   }
 
-  de265_error error = img->alloc_image(w,h, chroma, sps, true, decctx, /*NULL,*/ pts, user_data, isOutputImage);
+  de265_error error = img->alloc_image(w,h, chroma, sps, true, decctx, /*nullptr,*/ pts, user_data, isOutputImage);
   if (error) {
     return -error;
   }

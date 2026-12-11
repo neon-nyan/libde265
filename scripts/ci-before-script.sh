@@ -29,20 +29,40 @@ if [ -z "$CURRENT_OS" ]; then
     fi
 fi
 
-if [ ! -z "$TARGET_HOST" ]; then
-    # Make sure the correct compiler will be used.
-    unset CC
-    unset CXX
-fi
+CMAKE_OPTS=""
 
 if [ "$CURRENT_OS" = "osx" ]; then
-    export PATH="/usr/local/opt/qt@5/bin:$PATH"
-    export PKG_CONFIG_PATH="/usr/local/opt/qt@5/lib/pkgconfig"
+    HOMEBREW_PREFIX="$(brew --prefix)"
+    export PATH="$HOMEBREW_PREFIX/opt/qt@5/bin:$PATH"
+    export PKG_CONFIG_PATH="$HOMEBREW_PREFIX/opt/qt@5/lib/pkgconfig"
 fi
 
-if [ -z "$CMAKE" ]; then
-    ./autogen.sh
-    ./configure --host=$TARGET_HOST
-else
-    cmake .
+# Valgrind on Ubuntu 22.04 cannot handle DWARF5 debug info produced by clang.
+# Force DWARF4 so valgrind can read the debug info.
+if [ "$CURRENT_OS" = "linux" ] && [ "$CC" = "clang" ]; then
+    CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_C_FLAGS=-gdwarf-4 -DCMAKE_CXX_FLAGS=-gdwarf-4"
 fi
+
+# Select toolchain file for cross-compilation
+if [ "$WINE" = "wine" ]; then
+    CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw-i686.cmake"
+elif [ "$WINE" = "wine64" ]; then
+    CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw-x86_64.cmake"
+elif ( echo "$TARGET_HOST" | grep -q "^arm" ); then
+    if [ "$CC" = "clang" ]; then
+        CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/arm-linux-gnueabihf-clang.cmake"
+    else
+        CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/arm-linux-gnueabihf.cmake"
+    fi
+fi
+
+# The decode-stream tests only check the decoded output (which is bit-exact
+# regardless of optimization level), but the SIMD kernels are extremely slow
+# when built without optimization (-O0, the default), so a single 1080p stream
+# can exceed the per-file timeout. Build optimized for those tests. The
+# valgrind builds (no DECODESTREAMS) keep the default build for precise checks.
+if [ ! -z "$DECODESTREAMS" ]; then
+    CMAKE_OPTS="$CMAKE_OPTS -DCMAKE_BUILD_TYPE=Release"
+fi
+
+cmake -B build -S . $CMAKE_OPTS

@@ -20,7 +20,6 @@
 
 #include "image.h"
 #include "decctx.h"
-#include "en265.h"
 
 #include <atomic>
 
@@ -38,6 +37,8 @@
 #ifdef HAVE_SSE4_1
 // SSE code processes 128bit per iteration and thus might read more data
 // than is later actually used.
+// NOTE: custom image allocators have to provide this padding too. When increasing
+// it, update the de265_image_allocation documentation in de265.h accordingly.
 #define MEMORY_PADDING  16
 #else
 #define MEMORY_PADDING  0
@@ -45,17 +46,17 @@
 
 #define STANDARD_ALIGNMENT 16
 
-#ifdef HAVE___MINGW_ALIGNED_MALLOC
+#if defined(__MINGW32__)
 #define ALLOC_ALIGNED(alignment, size)         __mingw_aligned_malloc((size), (alignment))
 #define FREE_ALIGNED(mem)                      __mingw_aligned_free((mem))
-#elif _WIN32
+#elif defined(_MSC_VER)
 #define ALLOC_ALIGNED(alignment, size)         _aligned_malloc((size), (alignment))
 #define FREE_ALIGNED(mem)                      _aligned_free((mem))
 #elif defined(HAVE_POSIX_MEMALIGN)
 static inline void *ALLOC_ALIGNED(size_t alignment, size_t size) {
-    void *mem = NULL;
+    void *mem = nullptr;
     if (posix_memalign(&mem, alignment, size) != 0) {
-        return NULL;
+        return nullptr;
     }
     return mem;
 };
@@ -67,30 +68,31 @@ static inline void *ALLOC_ALIGNED(size_t alignment, size_t size) {
 
 #define ALLOC_ALIGNED_16(size)              ALLOC_ALIGNED(16, size)
 
-static const int alignment = 16;
-
 LIBDE265_API void* de265_alloc_image_plane(struct de265_image* img, int cIdx,
                                            void* inputdata, int inputstride, void *userdata)
 {
   int alignment = STANDARD_ALIGNMENT;
-  int stride = (img->get_width(cIdx) + alignment-1) / alignment * alignment;
-  int height = img->get_height(cIdx);
+  uint32_t stride = (img->get_width(cIdx) + alignment-1) / alignment * alignment;
+  uint32_t height = img->get_height(cIdx);
 
-  uint8_t* p = (uint8_t *)ALLOC_ALIGNED_16(stride * height + MEMORY_PADDING);
+  // size computed in size_t: stride*height can exceed UINT32_MAX for large planes
+  uint8_t* p = static_cast<uint8_t*>(ALLOC_ALIGNED_16(static_cast<size_t>(stride) * height + MEMORY_PADDING));
 
-  if (p==NULL) { return NULL; }
+  if (p==nullptr) { return nullptr; }
 
   img->set_image_plane(cIdx, p, stride, userdata);
 
   // copy input data if provided
 
-  if (inputdata != NULL) {
-    if (inputstride == stride) {
-      memcpy(p, inputdata, stride*height);
+  if (inputdata != nullptr) {
+    if (inputstride == static_cast<int>(stride)) {
+      memcpy(p, inputdata, static_cast<size_t>(stride) * height);
     }
     else {
-      for (int y=0;y<height;y++) {
-        memcpy(p+y*stride, ((char*)inputdata) + inputstride*y, inputstride);
+      for (uint32_t y=0;y<height;y++) {
+        memcpy(p + static_cast<size_t>(y) * stride,
+               static_cast<char*>(inputdata) + static_cast<size_t>(inputstride) * y,
+               inputstride);
       }
     }
   }
@@ -101,7 +103,7 @@ LIBDE265_API void* de265_alloc_image_plane(struct de265_image* img, int cIdx,
 
 LIBDE265_API void de265_free_image_plane(struct de265_image* img, int cIdx)
 {
-  uint8_t* p = (uint8_t*)img->get_image_plane(cIdx);
+  uint8_t* p = img->get_image_plane(cIdx);
   assert(p);
   FREE_ALIGNED(p);
 }
@@ -110,36 +112,41 @@ LIBDE265_API void de265_free_image_plane(struct de265_image* img, int cIdx)
 static int  de265_image_get_buffer(de265_decoder_context* ctx,
                                    de265_image_spec* spec, de265_image* img, void* userdata)
 {
-  const int rawChromaWidth  = spec->width  / img->SubWidthC;
-  const int rawChromaHeight = spec->height / img->SubHeightC;
+  const uint32_t rawChromaWidth  = spec->width  / img->SubWidthC;
+  const uint32_t rawChromaHeight = spec->height / img->SubHeightC;
 
-  int luma_stride   = (spec->width    + spec->alignment-1) / spec->alignment * spec->alignment;
-  int chroma_stride = (rawChromaWidth + spec->alignment-1) / spec->alignment * spec->alignment;
+  uint32_t luma_stride   = (spec->width    + spec->alignment-1) / spec->alignment * spec->alignment;
+  uint32_t chroma_stride = (rawChromaWidth + spec->alignment-1) / spec->alignment * spec->alignment;
 
   assert(img->BitDepth_Y >= 8 && img->BitDepth_Y <= 16);
   assert(img->BitDepth_C >= 8 && img->BitDepth_C <= 16);
 
-  int luma_bpl   = luma_stride   * ((img->BitDepth_Y+7)/8);
-  int chroma_bpl = chroma_stride * ((img->BitDepth_C+7)/8);
+  uint32_t luma_bpl   = luma_stride   * ((img->BitDepth_Y+7)/8);
+  uint32_t chroma_bpl = chroma_stride * ((img->BitDepth_C+7)/8);
 
-  int luma_height   = spec->height;
-  int chroma_height = rawChromaHeight;
+  uint32_t luma_height   = spec->height;
+  uint32_t chroma_height = rawChromaHeight;
 
   bool alloc_failed = false;
 
-  uint8_t* p[3] = { 0,0,0 };
-  p[0] = (uint8_t *)ALLOC_ALIGNED_16(luma_height   * luma_bpl   + MEMORY_PADDING);
-  if (p[0]==NULL) { alloc_failed=true; }
+  // Compute the plane sizes in size_t. Each operand fits in uint32_t, but the
+  // height * bytes-per-line product can exceed UINT32_MAX for large frames, so
+  // the multiplication must be done in 64 bits. Computing it in 32 bits wraps
+  // the allocation size to a small value while fill_image() later writes the
+  // real (size_t) size -> heap buffer overflow (GHSA-vv8h-932h-7r86).
+  uint8_t* p[3] = { nullptr,nullptr,nullptr };
+  p[0] = static_cast<uint8_t*>(ALLOC_ALIGNED_16(static_cast<size_t>(luma_height) * luma_bpl + MEMORY_PADDING));
+  if (p[0]==nullptr) { alloc_failed=true; }
 
   if (img->get_chroma_format() != de265_chroma_mono) {
-    p[1] = (uint8_t *)ALLOC_ALIGNED_16(chroma_height * chroma_bpl + MEMORY_PADDING);
-    p[2] = (uint8_t *)ALLOC_ALIGNED_16(chroma_height * chroma_bpl + MEMORY_PADDING);
+    p[1] = static_cast<uint8_t*>(ALLOC_ALIGNED_16(static_cast<size_t>(chroma_height) * chroma_bpl + MEMORY_PADDING));
+    p[2] = static_cast<uint8_t*>(ALLOC_ALIGNED_16(static_cast<size_t>(chroma_height) * chroma_bpl + MEMORY_PADDING));
 
-    if (p[1]==NULL || p[2]==NULL) { alloc_failed=true; }
+    if (p[1]==nullptr || p[2]==nullptr) { alloc_failed=true; }
   }
   else {
-    p[1] = NULL;
-    p[2] = NULL;
+    p[1] = nullptr;
+    p[2] = nullptr;
     chroma_stride = 0;
   }
 
@@ -152,9 +159,9 @@ static int  de265_image_get_buffer(de265_decoder_context* ctx,
     return 0;
   }
 
-  img->set_image_plane(0, p[0], luma_stride, NULL);
-  img->set_image_plane(1, p[1], chroma_stride, NULL);
-  img->set_image_plane(2, p[2], chroma_stride, NULL);
+  img->set_image_plane(0, p[0], luma_stride, nullptr);
+  img->set_image_plane(1, p[1], chroma_stride, nullptr);
+  img->set_image_plane(2, p[2], chroma_stride, nullptr);
 
   img->fill_image(0,0,0);
 
@@ -165,7 +172,7 @@ static void de265_image_release_buffer(de265_decoder_context* ctx,
                                        de265_image* img, void* userdata)
 {
   for (int i=0;i<3;i++) {
-    uint8_t* p = (uint8_t*)img->get_image_plane(i);
+    uint8_t* p = img->get_image_plane(i);
     if (p) {
       FREE_ALIGNED(p);
     }
@@ -179,7 +186,7 @@ de265_image_allocation de265_image::default_image_allocation = {
 };
 
 
-void de265_image::set_image_plane(int cIdx, uint8_t* mem, int stride, void *userdata)
+void de265_image::set_image_plane(int cIdx, uint8_t* mem, ptrdiff_t stride, void *userdata)
 {
   pixels[cIdx] = mem;
   plane_user_data[cIdx] = userdata;
@@ -189,45 +196,7 @@ void de265_image::set_image_plane(int cIdx, uint8_t* mem, int stride, void *user
 }
 
 
-de265_image::de265_image()
-{
-  ID = -1;
-  removed_at_picture_id = 0; // picture not used, so we can assume it has been removed
-
-  decctx = NULL;
-  //encctx = NULL;
-
-  //encoder_image_release_func = NULL;
-
-  //alloc_functions.get_buffer = NULL;
-  //alloc_functions.release_buffer = NULL;
-
-  for (int c=0;c<3;c++) {
-    pixels[c] = NULL;
-    pixels_confwin[c] = NULL;
-    plane_user_data[c] = NULL;
-  }
-
-  width=height=0;
-
-  pts = 0;
-  user_data = NULL;
-
-  ctb_progress = NULL;
-
-  integrity = INTEGRITY_NOT_DECODED;
-
-  picture_order_cnt_lsb = -1; // undefined
-  PicOrderCntVal = -1; // undefined
-  PicState = UnusedForReference;
-  PicOutputFlag = false;
-
-  nThreadsQueued   = 0;
-  nThreadsRunning  = 0;
-  nThreadsBlocked  = 0;
-  nThreadsFinished = 0;
-  nThreadsTotal    = 0;
-}
+de265_image::de265_image() = default;
 
 
 de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
@@ -353,8 +322,8 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
   spec.visible_height= height_confwin;
 
 
-  BitDepth_Y = (sps==NULL) ? 8 : sps->BitDepth_Y;
-  BitDepth_C = (sps==NULL) ? 8 : sps->BitDepth_C;
+  BitDepth_Y = (sps==nullptr) ? 8 : sps->BitDepth_Y;
+  BitDepth_C = (sps==nullptr) ? 8 : sps->BitDepth_C;
 
   bpp_shift[0] = (BitDepth_Y <= 8) ? 0 : 1;
   bpp_shift[1] = (BitDepth_C <= 8) ? 0 : 1;
@@ -363,7 +332,7 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
 
   // allocate memory and set conformance window pointers
 
-  void* alloc_userdata = NULL;
+  void* alloc_userdata = nullptr;
   if (decctx) alloc_userdata = decctx->param_image_allocation_userdata;
   // if (encctx) alloc_userdata = encctx->param_image_allocation_userdata; // actually not needed
 
@@ -373,12 +342,12 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
 
     // if we do not provide a release function, use our own
 
-    if (encoder_image_release_func == NULL) {
+    if (encoder_image_release_func == nullptr) {
       image_allocation_functions = de265_image::default_image_allocation;
     }
     else {
-      image_allocation_functions.get_buffer     = NULL;
-      image_allocation_functions.release_buffer = NULL;
+      image_allocation_functions.get_buffer     = nullptr;
+      image_allocation_functions.release_buffer = nullptr;
     }
   }
   else*/ if (decctx && useCustomAllocFunc) {
@@ -390,20 +359,9 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
 
   bool mem_alloc_success = true;
 
-  if (image_allocation_functions.get_buffer != NULL) {
+  if (image_allocation_functions.get_buffer != nullptr) {
     mem_alloc_success = image_allocation_functions.get_buffer(decctx, &spec, this,
                                                               alloc_userdata);
-
-    pixels_confwin[0] = pixels[0] + left*WinUnitX + top*WinUnitY*stride;
-
-    if (chroma_format != de265_chroma_mono) {
-      pixels_confwin[1] = pixels[1] + left + top*chroma_stride;
-      pixels_confwin[2] = pixels[2] + left + top*chroma_stride;
-    }
-    else {
-      pixels_confwin[1] = NULL;
-      pixels_confwin[2] = NULL;
-    }
 
     // check for memory shortage
 
@@ -411,6 +369,20 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
       {
         return DE265_ERROR_OUT_OF_MEMORY;
       }
+
+    // The strides count samples, not bytes. The accessor scales the whole offset
+    // to bytes for images with more than 8 bits.
+
+    pixels_confwin[0] = static_cast<uint8_t*>(get_image_plane_at_pos_any_depth(0, left*WinUnitX, top*WinUnitY));
+
+    if (chroma_format != de265_chroma_mono) {
+      pixels_confwin[1] = static_cast<uint8_t*>(get_image_plane_at_pos_any_depth(1, left, top));
+      pixels_confwin[2] = static_cast<uint8_t*>(get_image_plane_at_pos_any_depth(2, left, top));
+    }
+    else {
+      pixels_confwin[1] = nullptr;
+      pixels_confwin[2] = nullptr;
+    }
   }
 
   //alloc_functions = *allocfunc;
@@ -454,8 +426,9 @@ de265_error de265_image::alloc_image(int w,int h, enum de265_chroma c,
 
     // CTB info
 
-    if (ctb_info.width_in_units != sps->PicWidthInCtbsY ||
-        ctb_info.height_in_units != sps->PicHeightInCtbsY)
+    if (ctb_info.width_in_units  != sps->PicWidthInCtbsY  ||
+        ctb_info.height_in_units != sps->PicHeightInCtbsY ||
+        ctb_info.log2unitSize    != sps->Log2CtbSizeY)
       {
         delete[] ctb_progress;
 
@@ -497,7 +470,7 @@ void de265_image::release()
   if (pixels[0])
     {
       /*
-      if (encoder_image_release_func != NULL) {
+      if (encoder_image_release_func != nullptr) {
         encoder_image_release_func(encctx, this,
                                    encctx->param_image_allocation_userdata);
       }
@@ -505,13 +478,13 @@ void de265_image::release()
         image_allocation_functions.release_buffer(decctx, this,
                                                   decctx ?
                                                   decctx->param_image_allocation_userdata :
-                                                  NULL);
+                                                  nullptr);
       }
 
       for (int i=0;i<3;i++)
         {
-          pixels[i] = NULL;
-          pixels_confwin[i] = NULL;
+          pixels[i] = nullptr;
+          pixels_confwin[i] = nullptr;
         }
     }
 
@@ -529,51 +502,45 @@ void de265_image::fill_plane(int channel, int value)
   int bytes_per_pixel = get_bytes_per_pixel(channel);
   assert(value >= 0); // needed for the shift operation in the check below
 
+  // Each plane is allocated with MEMORY_PADDING trailing bytes for safe SSE overread; the
+  // memsets below cover that padding too so it never contains uninitialized heap data.
+  const size_t plane_bytes =
+      (channel == 0 ? static_cast<size_t>(stride) * height
+                    : static_cast<size_t>(chroma_stride) * chroma_height)
+      * bytes_per_pixel;
+
   if (bytes_per_pixel == 1) {
-    if (channel==0) {
-      memset(pixels[channel], value, stride * height);
-    }
-    else {
-      memset(pixels[channel], value, chroma_stride * chroma_height);
-    }
+    memset(pixels[channel], value, plane_bytes + MEMORY_PADDING);
   }
   else if ((value >> 8) == (value & 0xFF)) {
     assert(bytes_per_pixel == 2);
 
     // if we fill the same byte value to all bytes, we can still use memset()
-    if (channel==0) {
-      memset(pixels[channel], 0, stride * height * bytes_per_pixel);
-    }
-    else {
-      memset(pixels[channel], 0, chroma_stride * chroma_height * bytes_per_pixel);
-    }
+    memset(pixels[channel], value & 0xFF, plane_bytes + MEMORY_PADDING);
   }
   else {
     assert(bytes_per_pixel == 2);
     uint16_t v = value;
 
-    if (channel==0) {
-      // copy value into first row
-      for (int x = 0; x < width; x++) {
-        *(uint16_t*) (&pixels[channel][2 * x]) = v;
-      }
+    // Fill whole rows including the stride padding. This covers every byte of the
+    // plane, so no part of it is left with whatever the image allocator handed us.
 
-      // copy first row into remaining rows
-      for (int y = 1; y < height; y++) {
-        memcpy(pixels[channel] + y * stride * 2, pixels[channel], chroma_width * 2);
-      }
-    }
-    else {
-      // copy value into first row
-      for (int x = 0; x < chroma_width; x++) {
-        *(uint16_t*) (&pixels[channel][2 * x]) = v;
-      }
+    const ptrdiff_t row_width  = (channel==0 ? stride        : chroma_stride);
+    const int       nRows      = (channel==0 ? height        : chroma_height);
 
-      // copy first row into remaining rows
-      for (int y = 1; y < chroma_height; y++) {
-        memcpy(pixels[channel] + y * chroma_stride * 2, pixels[channel], chroma_width * 2);
-      }
+    // copy value into first row
+    for (ptrdiff_t x = 0; x < row_width; x++) {
+      *reinterpret_cast<uint16_t*>(&pixels[channel][2 * x]) = v;
     }
+
+    // copy first row into remaining rows
+    for (int y = 1; y < nRows; y++) {
+      memcpy(pixels[channel] + y * row_width * 2, pixels[channel], row_width * 2);
+    }
+
+#if MEMORY_PADDING > 0
+    memset(pixels[channel] + plane_bytes, 0, MEMORY_PADDING);
+#endif
   }
 }
 
@@ -740,13 +707,13 @@ void de265_image::wait_for_progress(thread_task* task, int ctbx,int ctby, int pr
 
 void de265_image::wait_for_progress(thread_task* task, int ctbAddrRS, int progress)
 {
-  if (task==NULL) { return; }
+  if (task==nullptr) { return; }
 
   de265_progress_lock* progresslock = &ctb_progress[ctbAddrRS];
   if (progresslock->get_progress() < progress) {
     thread_blocks();
 
-    assert(task!=NULL);
+    assert(task!=nullptr);
     task->state = thread_task::Blocked;
 
     /* TODO: check whether we are the first blocked task in the list.
@@ -821,9 +788,9 @@ bool de265_image::available_zscan(int xCurr,int yCurr, int xN,int yN) const
   if (xN>=sps->pic_width_in_luma_samples ||
       yN>=sps->pic_height_in_luma_samples) return false;
 
-  int minBlockAddrN = pps->MinTbAddrZS[ (xN>>sps->Log2MinTrafoSize) +
+  int minBlockAddrN = pps->scan->MinTbAddrZS[ (xN>>sps->Log2MinTrafoSize) +
                                         (yN>>sps->Log2MinTrafoSize) * sps->PicWidthInTbsY ];
-  int minBlockAddrCurr = pps->MinTbAddrZS[ (xCurr>>sps->Log2MinTrafoSize) +
+  int minBlockAddrCurr = pps->scan->MinTbAddrZS[ (xCurr>>sps->Log2MinTrafoSize) +
                                            (yCurr>>sps->Log2MinTrafoSize) * sps->PicWidthInTbsY ];
 
   if (minBlockAddrN > minBlockAddrCurr) return false;
@@ -838,8 +805,8 @@ bool de265_image::available_zscan(int xCurr,int yCurr, int xN,int yN) const
     return false;
   }
 
-  if (pps->TileIdRS[xCurrCtb + yCurrCtb*sps->PicWidthInCtbsY] !=
-      pps->TileIdRS[xNCtb    + yNCtb   *sps->PicWidthInCtbsY]) {
+  if (pps->scan->TileIdRS[xCurrCtb + yCurrCtb*sps->PicWidthInCtbsY] !=
+      pps->scan->TileIdRS[xNCtb    + yNCtb   *sps->PicWidthInCtbsY]) {
     return false;
   }
 

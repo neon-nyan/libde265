@@ -35,13 +35,15 @@
 #include "libde265/acceleration.h"
 #include "libde265/nal-parser.h"
 
+#include <array>
 #include <memory>
+#include <mutex>
 
-#define DE265_MAX_VPS_SETS 16   // this is the maximum as defined in the standard
-#define DE265_MAX_SPS_SETS 16   // this is the maximum as defined in the standard
-#define DE265_MAX_PPS_SETS 64   // this is the maximum as defined in the standard
+constexpr int DE265_MAX_VPS_SETS = 16;   // this is the maximum as defined in the standard
+constexpr int DE265_MAX_SPS_SETS = 16;   // this is the maximum as defined in the standard
+constexpr int DE265_MAX_PPS_SETS = 64;   // this is the maximum as defined in the standard
 
-#define MAX_WARNINGS 20
+constexpr int MAX_WARNINGS = 20;
 
 
 class slice_segment_header;
@@ -93,10 +95,10 @@ public:
 
   // quantization
 
-  int IsCuQpDeltaCoded;
-  int CuQpDelta;
-  int IsCuChromaQpOffsetCoded;
-  int CuQpOffsetCb, CuQpOffsetCr;
+  int IsCuQpDeltaCoded = 0;
+  int CuQpDelta = 0;
+  int IsCuChromaQpOffsetCoded = 0;
+  int CuQpOffsetCb = 0, CuQpOffsetCr = 0;
 
   int currentQPY;
   int currentQG_x, currentQG_y;
@@ -109,17 +111,16 @@ public:
   context_model_table ctx_model;
   uint8_t StatCoeff[4];
 
-  decoder_context* decctx;
-  struct de265_image *img;
-  slice_segment_header* shdr;
+  decoder_context* decctx = nullptr;
+  struct de265_image *img = nullptr;
+  slice_segment_header* shdr = nullptr;
 
-  image_unit* imgunit;
-  slice_unit* sliceunit;
-  thread_task* task; // executing thread_task or NULL if not multi-threaded
+  image_unit* imgunit = nullptr;
+  slice_unit* sliceunit = nullptr;
+  thread_task* task; // executing thread_task or nullptr if not multi-threaded
 
-private:
-  thread_context(const thread_context&); // not allowed
-  const thread_context& operator=(const thread_context&); // not allowed
+  thread_context(const thread_context&) = delete;
+  thread_context& operator=(const thread_context&) = delete;
 };
 
 
@@ -127,17 +128,13 @@ private:
 class error_queue
 {
  public:
-  error_queue();
-
   void add_warning(de265_error warning, bool once);
   de265_error get_warning();
 
  private:
   std::mutex m_mutex;
-  de265_error warnings[MAX_WARNINGS];
-  int nWarnings;
-  de265_error warnings_shown[MAX_WARNINGS]; // warnings that have already occurred
-  int nWarningsShown;
+  std::vector<de265_error> warnings;
+  std::vector<de265_error> warnings_shown; // warnings that have already occurred
 };
 
 
@@ -148,7 +145,7 @@ public:
   slice_unit(decoder_context* decctx);
   ~slice_unit();
 
-  NAL_unit* nal;   // we are the owner
+  std::unique_ptr<NAL_unit> nal;   // we are the owner
   slice_segment_header* shdr;  // not the owner (de265_image is owner)
   bitreader reader;
 
@@ -185,9 +182,8 @@ private:
 public:
   decoder_context* ctx;
 
-private:
-  slice_unit(const slice_unit&); // not allowed
-  const slice_unit& operator=(const slice_unit&); // not allowed
+  slice_unit(const slice_unit&) = delete;
+  slice_unit& operator=(const slice_unit&) = delete;
 };
 
 
@@ -197,7 +193,7 @@ public:
   image_unit();
   ~image_unit();
 
-  de265_image* img;
+  de265_image* img = nullptr;
   de265_image  sao_output; // if SAO is used, this is allocated and used as SAO output buffer
 
   std::vector<slice_unit*> slice_units;
@@ -210,7 +206,7 @@ public:
       }
     }
 
-    return NULL;
+    return nullptr;
   }
 
   slice_unit* get_prev_slice_segment(slice_unit* s) const {
@@ -220,7 +216,7 @@ public:
       }
     }
 
-    return NULL;
+    return nullptr;
   }
 
   slice_unit* get_next_slice_segment(slice_unit* s) const {
@@ -230,12 +226,12 @@ public:
       }
     }
 
-    return NULL;
+    return nullptr;
   }
 
   void dump_slices() const {
     for (size_t i=0; i<slice_units.size(); i++) {
-      printf("[%zu] = %p\n",i,slice_units[i]);
+      printf("[%zu] = %p\n",i,static_cast<void*>(slice_units[i]));
     }
   }
 
@@ -254,20 +250,38 @@ public:
          Unknown, // SPS/PPS available
          Reference, // will be used as reference
          Leaf       // not a reference picture
-  } role;
+  } role = Invalid;
 
   enum { Unprocessed,
          InProgress,
          Decoded,
          Dropped         // will not be decoded
-  } state;
+  } state = Unprocessed;
 
   std::vector<thread_task*> tasks; // we are the owner
 
   /* Saved context models for WPP.
      There is one saved model for the initialization of each CTB row.
-     The array is unused for non-WPP streams. */
+     The array is unused for non-WPP streams.
+
+     Threading: context_model_table is a reference-counted handle (model
+     pointer plus refcount pointer) that is not thread-safe, so each slot is
+     touched by exactly one producer and one consumer and never concurrently.
+     The row task of row N stores into ctx_models[N] after decoding CTB x=1
+     and only then signals CTB_PROGRESS_PREFILTER for that CTB; the row task
+     of row N+1 waits for that progress before it copies and releases the
+     slot. The acquire/release ordering of de265_progress_lock makes the
+     store visible to the consumer, so no lock is needed. This relies on the
+     wait never being skipped because of stale progress: slice segments must
+     arrive in increasing address order (slice_segment_order_is_valid()) and
+     decode_slice_unit_WPP() resets the progress of the rows it schedules
+     (GHSA-xp3h-6f5r-8cxp). */
   std::vector<context_model_table> ctx_models;  // TODO: move this into image ?
+
+  /* Saved StatCoeff[] (persistent_rice_adaptation state) parallel to ctx_models.
+     Per HEVC RExt, this state must be carried across WPP CTB rows together
+     with the CABAC context. */
+  std::vector<std::array<uint8_t, 4>> StatCoeff_models;
 };
 
 
@@ -299,8 +313,8 @@ class decoder_context : public base_context {
 
   void reset();
 
-  bool has_sps(int id) const { return (bool)sps[id]; }
-  bool has_pps(int id) const { return (bool)pps[id]; }
+  bool has_sps(int id) const { return sps[id] != nullptr; }
+  bool has_pps(int id) const { return pps[id] != nullptr; }
 
   std::shared_ptr<const seq_parameter_set> get_shared_sps(int id) { return sps[id]; }
   std::shared_ptr<const pic_parameter_set> get_shared_pps(int id) { return pps[id]; }
@@ -319,7 +333,7 @@ class decoder_context : public base_context {
   uint8_t get_nal_unit_type() const { return nal_unit_type; }
   bool    get_RapPicFlag() const { return RapPicFlag; }
 
-  de265_error decode_NAL(NAL_unit* nal);
+  de265_error decode_NAL(std::unique_ptr<NAL_unit> nal);
 
   de265_error decode(int* more);
   de265_error decode_some(bool* did_work);
@@ -342,24 +356,31 @@ class decoder_context : public base_context {
 
   // --- parameters ---
 
-  bool param_sei_check_hash;
-  bool param_conceal_stream_errors;
-  bool param_suppress_faulty_pictures;
+  bool param_sei_check_hash = false;
+  bool param_conceal_stream_errors = true;
+  bool param_suppress_faulty_pictures = false;
 
-  int  param_sps_headers_fd;
-  int  param_vps_headers_fd;
-  int  param_pps_headers_fd;
-  int  param_slice_headers_fd;
+  int  param_sps_headers_fd = -1;
+  int  param_vps_headers_fd = -1;
+  int  param_pps_headers_fd = -1;
+  int  param_slice_headers_fd = -1;
 
-  bool param_disable_deblocking;
-  bool param_disable_sao;
+  bool param_disable_deblocking = false;
+  bool param_disable_sao = false;
   //bool param_disable_mc_residual_idct;  // not implemented yet
   //bool param_disable_intra_residual_idct;  // not implemented yet
 
+  de265_security_limits param_security_limits = {
+    1,                // version
+    8192 * 8192,      // max_image_size_pixels
+    16 * 1024 * 1024, // max_NAL_size_bytes
+    256               // max_SEI_messages
+  };
+
   void set_image_allocation_functions(de265_image_allocation* allocfunc, void* userdata);
 
-  de265_image_allocation param_image_allocation_functions;
-  void*                  param_image_allocation_userdata;
+  de265_image_allocation param_image_allocation_functions; // initialized in constructor
+  void*                  param_image_allocation_userdata = nullptr;
 
 
   // --- input stream data ---
@@ -384,7 +405,7 @@ class decoder_context : public base_context {
   de265_error read_pps_NAL(bitreader&);
   de265_error read_sei_NAL(bitreader& reader, bool suffix);
   de265_error read_eos_NAL(bitreader& reader);
-  de265_error read_slice_NAL(bitreader&, NAL_unit* nal, nal_header& nal_hdr);
+  de265_error read_slice_NAL(bitreader&, std::unique_ptr<NAL_unit> nal, nal_header& nal_hdr);
 
  private:
   // --- internal data ---
@@ -401,7 +422,7 @@ class decoder_context : public base_context {
   thread_pool thread_pool_;
 
  private:
-  int num_worker_threads;
+  int num_worker_threads = 0;
 
 
  public:
@@ -415,14 +436,14 @@ class decoder_context : public base_context {
 
  private:
   // input parameters
-  int limit_HighestTid;    // never switch to a layer above this one
-  int framerate_ratio;
+  int limit_HighestTid = 6;    // never switch to a layer above this one
+  int framerate_ratio = 100;
 
   // current control parameters
-  int goal_HighestTid;     // this is the layer we want to decode at
-  int layer_framerate_ratio; // ratio of frames to keep in the current layer
+  int goal_HighestTid = 6;     // this is the layer we want to decode at
+  int layer_framerate_ratio = 100; // ratio of frames to keep in the current layer
 
-  int current_HighestTid;  // the layer which we are currently decoding
+  int current_HighestTid = 6;  // the layer which we are currently decoding
 
   struct {
     int8_t tid;
@@ -438,76 +459,82 @@ class decoder_context : public base_context {
 
   decoded_picture_buffer dpb;
 
-  int current_image_poc_lsb;
-  bool first_decoded_picture;
-  bool NoRaslOutputFlag;
-  bool HandleCraAsBlaFlag;
-  bool FirstAfterEndOfSequenceNAL;
+  int current_image_poc_lsb = -1;
+  bool first_decoded_picture = true;
+  bool NoRaslOutputFlag = false;
+  bool HandleCraAsBlaFlag = false;
+  bool FirstAfterEndOfSequenceNAL = false;
 
-  int  PicOrderCntMsb;
-  int prevPicOrderCntLsb;  // at precTid0Pic
-  int prevPicOrderCntMsb;  // at precTid0Pic
+  int  PicOrderCntMsb = 0;
+  int prevPicOrderCntLsb = 0;  // at precTid0Pic
+  int prevPicOrderCntMsb = 0;  // at precTid0Pic
 
-  de265_image* img;
+  de265_image* img = nullptr;
 
  public:
-  const slice_segment_header* previous_slice_header; /* Remember the last slice for a successive
+  const slice_segment_header* previous_slice_header = nullptr; /* Remember the last slice for a successive
 								  dependent slice. */
 
 
   // --- motion compensation ---
 
  public:
-  int PocLsbLt[MAX_NUM_REF_PICS];
-  int UsedByCurrPicLt[MAX_NUM_REF_PICS];
-  int DeltaPocMsbCycleLt[MAX_NUM_REF_PICS];
+  int PocLsbLt[MAX_NUM_REF_PICS]{};
+  int UsedByCurrPicLt[MAX_NUM_REF_PICS]{};
+  uint32_t DeltaPocMsbCycleLt[MAX_NUM_REF_PICS]{};
  private:
-  int CurrDeltaPocMsbPresentFlag[MAX_NUM_REF_PICS];
-  int FollDeltaPocMsbPresentFlag[MAX_NUM_REF_PICS];
+  int CurrDeltaPocMsbPresentFlag[MAX_NUM_REF_PICS]{};
+  int FollDeltaPocMsbPresentFlag[MAX_NUM_REF_PICS]{};
 
   // The number of entries in the lists below.
-  int NumPocStCurrBefore;
-  int NumPocStCurrAfter;
-  int NumPocStFoll;
-  int NumPocLtCurr;
-  int NumPocLtFoll;
+  int NumPocStCurrBefore = 0;
+  int NumPocStCurrAfter = 0;
+  int NumPocStFoll = 0;
+  int NumPocLtCurr = 0;
+  int NumPocLtFoll = 0;
 
   // These lists contain absolute POC values.
-  int PocStCurrBefore[MAX_NUM_REF_PICS]; // used for reference in current picture, smaller POC
-  int PocStCurrAfter[MAX_NUM_REF_PICS];  // used for reference in current picture, larger POC
-  int PocStFoll[MAX_NUM_REF_PICS]; // not used for reference in current picture, but in future picture
-  int PocLtCurr[MAX_NUM_REF_PICS]; // used in current picture
-  int PocLtFoll[MAX_NUM_REF_PICS]; // used in some future picture
+  int PocStCurrBefore[MAX_NUM_REF_PICS]{}; // used for reference in current picture, smaller POC
+  int PocStCurrAfter[MAX_NUM_REF_PICS]{};  // used for reference in current picture, larger POC
+  int PocStFoll[MAX_NUM_REF_PICS]{}; // not used for reference in current picture, but in future picture
+  int PocLtCurr[MAX_NUM_REF_PICS]{}; // used in current picture
+  int PocLtFoll[MAX_NUM_REF_PICS]{}; // used in some future picture
 
   // These lists contain indices into the DPB.
-  int RefPicSetStCurrBefore[MAX_NUM_REF_PICS];
-  int RefPicSetStCurrAfter[MAX_NUM_REF_PICS];
-  int RefPicSetStFoll[MAX_NUM_REF_PICS];
-  int RefPicSetLtCurr[MAX_NUM_REF_PICS];
-  int RefPicSetLtFoll[MAX_NUM_REF_PICS];
+  int RefPicSetStCurrBefore[MAX_NUM_REF_PICS]{};
+  int RefPicSetStCurrAfter[MAX_NUM_REF_PICS]{};
+  int RefPicSetStFoll[MAX_NUM_REF_PICS]{};
+  int RefPicSetLtCurr[MAX_NUM_REF_PICS]{};
+  int RefPicSetLtFoll[MAX_NUM_REF_PICS]{};
 
 
   // --- parameters derived from parameter sets ---
 
   // NAL
 
-  uint8_t nal_unit_type;
+  uint8_t nal_unit_type = 0;
 
-  char IdrPicFlag;
-  char RapPicFlag;
+  bool IdrPicFlag = false;
+  bool RapPicFlag = false;
 
 
   // --- image unit queue ---
 
   std::vector<image_unit*> image_units;
 
-  bool flush_reorder_buffer_at_this_frame;
+  bool flush_reorder_buffer_at_this_frame = false;
 
  private:
   void init_thread_context(thread_context* tctx);
-  void add_task_decode_CTB_row(thread_context* tctx, bool firstSliceSubstream, int ctbRow);
+  void add_task_decode_CTB_row(thread_context* tctx, bool firstSliceSubstream, uint16_t ctbRow);
   void add_task_decode_slice_segment(thread_context* tctx, bool firstSliceSubstream,
-                                     int ctbX,int ctbY);
+                                     uint16_t ctbX, uint16_t ctbY);
+
+  /* Check that the slice segment 'shdr' may be appended to 'imgunit', i.e. that
+     its first CTB follows the previous slice segment of the picture in tile-scan
+     order (H.265 7.4.2.4.5). Adds a warning and marks the image as faulty when
+     the slice segment has to be dropped. */
+  bool slice_segment_order_is_valid(image_unit* imgunit, const slice_segment_header* shdr);
 
   void mark_whole_slice_as_processed(image_unit* imgunit,
                                      slice_unit* sliceunit,

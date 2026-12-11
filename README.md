@@ -8,9 +8,13 @@ libde265 is an open source implementation of the h.265 video codec.
 It is written from scratch and has a plain C API to enable
 a simple integration into other software.
 
-libde265 supports WPP and tile-based multithreading and includes SSE optimizations.
-The decoder includes all features of the Main profile and correctly decodes almost all
-conformance streams (see [[wiki page](https://github.com/strukturag/libde265/wiki/Decoder-conformance)]).
+libde265 supports WPP and tile-based multithreading and includes SSE, AVX2 and AVX-512
+optimizations.
+The decoder includes all features of the Main profile, and it supports Main 10 and the
+Range Extensions: bit depths from 8 to 16 bit (independently for luma and chroma), the
+4:2:0, 4:2:2, 4:4:4 and monochrome chroma formats, and the Range Extensions coding tools.
+It correctly decodes almost all conformance streams (see
+[[wiki page](https://github.com/strukturag/libde265/wiki/Decoder-conformance)]).
 
 A list of supported features are available in the [wiki](https://github.com/strukturag/libde265/wiki/Supported-decoding-features).
 
@@ -54,7 +58,7 @@ Building
 
 [![Build Status](https://github.com/strukturag/libde265/workflows/build/badge.svg)](https://github.com/strukturag/libde265/actions) [![Build Status](https://ci.appveyor.com/api/projects/status/github/strukturag/libde265?svg=true)](https://ci.appveyor.com/project/strukturag/libde265)
 
-libde265 uses the CMake build system. Please do not use to deprecated autotools scripts.
+libde265 uses the CMake build system.
 To compile libde265, run
 ````
 mkdir build
@@ -81,20 +85,6 @@ or
   http://github.com/farindk/libvideogfx
 
 
-You can disable building of the example programs by running `./configure` with
-<pre>
-  --disable-dec265        Do not build the dec265 decoder program.
-  --disable-sherlock265   Do not build the sherlock265 visual inspection program.
-</pre>
-
-Additional logging information can be turned on and off using these `./configure` flags:
-<pre>
-  --enable-log-error      turn on logging at error level (default=yes)
-  --enable-log-info       turn on logging at info level (default=no)
-  --enable-log-trace      turn on logging at trace level (default=no)
-</pre>
-
-
 Build using cmake
 =================
 
@@ -108,8 +98,25 @@ cmake ..
 make
 ```
 
-See the [cmake documentation](http://www.cmake.org) for further information on
-using cmake on other platforms.
+You can disable building of the example programs by running `cmake` with
+<pre>
+  -DENABLE_DECODER=off     Do not build the dec265 decoder program.
+  -DENABLE_SHERLOCK265=off Do not build the sherlock265 visual inspection program.
+</pre>
+
+Optimized (non-Debug) builds hide all symbols except the public API, which makes
+the decoder faster and the shared library smaller. The encoder and the internal
+development tools need the internal symbols, so enabling them keeps everything
+exported. To export all symbols even from an optimized decoder-only build, run
+`cmake` with
+<pre>
+  -DFORCE_FULL_VISIBILITY=on
+</pre>
+
+Additional logging information can be turned on and off using these `./configure` flags:
+<pre>
+  -DDE265_LOG_LEVEL={error;info;debug;trace}
+</pre>
 
 
 Building using vcpkg
@@ -156,7 +163,7 @@ Libde265 has been integrated into these applications:
 
 ## Packaging status
 
-[![libde265 packaging status](https://repology.org/badge/vertical-allrepos/libde265.svg?exclude_unsupported=1&columns=3&exclude_sources=modules,site&header=libde265%20packaging%20status)](https://repology.org/project/libheif/versions)
+[![libde265 packaging status](https://repology.org/badge/vertical-allrepos/libde265.svg?exclude_unsupported=1&columns=3&exclude_sources=modules,site&header=libde265%20packaging%20status)](https://repology.org/project/libde265/versions)
 
 
 License
@@ -171,5 +178,5 @@ See `COPYING` for more details.
 The short video clip in the 'testdata' directory is from the movie 'Girl Shy', which is in the public domain.
 
 Copyright (c) 2013-2014 Struktur AG<br>
-Copyright (c) 2013-2025 Dirk Farin<br>
+Copyright (c) 2013-2026 Dirk Farin<br>
 Contact: Dirk Farin <dirk.farin@gmail.com>

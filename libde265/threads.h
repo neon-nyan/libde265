@@ -33,7 +33,7 @@
 
 #ifdef _WIN32
 #if !defined(NOMINMAX)
-#define NOMINMAX 1
+#define NOMINMAX
 #endif
 #include <windows.h>
 #include "../extra/win32cond.h"
@@ -42,6 +42,7 @@
 #endif
 #endif  // _WIN32
 
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
@@ -56,10 +57,16 @@ public:
   void set_progress(int progress);
   void increase_progress(int progress);
   int  get_progress() const;
-  void reset(int value=0) { mProgress=value; }
+  void reset(int value=0) { mProgress.store(value, std::memory_order_release); }
 
 private:
-  int mProgress;
+  // Read lock-free on the fast paths of wait_for_progress()/get_progress()
+  // while written under 'mutex'. It must be atomic so those reads are not a
+  // data race, and it carries acquire/release ordering so that the state a
+  // producer wrote before signalling progress (e.g. the saved WPP row context)
+  // is published to a consumer that observes the progress value without taking
+  // the mutex (GHSA-xp3h-6f5r-8cxp).
+  std::atomic<int> mProgress;
 
   // private data
 
@@ -83,7 +90,7 @@ public:
 };
 
 
-#define MAX_THREADS 32
+constexpr int MAX_THREADS = 32;
 
 /* TODO NOTE: When unblocking a task, we have to check first
    if there are threads waiting because of the run-count limit.
@@ -94,26 +101,26 @@ public:
 class thread_pool
 {
  public:
+  de265_error start(int num_threads);
+  void        stop(); // do not process remaining tasks
+  void        add_task(thread_task* task);
+
+
   bool stopped;
 
   std::deque<thread_task*> tasks;  // we are not the owner
 
-  std::thread thread[MAX_THREADS];
-  int num_threads;
-
   int num_threads_working;
-
-  int ctbx[MAX_THREADS]; // the CTB the thread is working on
-  int ctby[MAX_THREADS];
 
   std::mutex  mutex;
   std::condition_variable  cond_var;
+
+private:
+  std::thread thread[MAX_THREADS];
+  int num_threads;
+
+  //int ctbx[MAX_THREADS]; // the CTB the thread is working on
+  //int ctby[MAX_THREADS];
 };
-
-
-de265_error start_thread_pool(thread_pool* pool, int num_threads);
-void        stop_thread_pool(thread_pool* pool); // do not process remaining tasks
-
-void        add_task(thread_pool* pool, thread_task* task); // TOCO: can make thread_task const
 
 #endif

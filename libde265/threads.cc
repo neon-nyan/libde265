@@ -31,7 +31,7 @@
 
 de265_progress_lock::de265_progress_lock()
 {
-  mProgress = 0;
+  mProgress.store(0, std::memory_order_relaxed);
 }
 
 de265_progress_lock::~de265_progress_lock()
@@ -40,12 +40,15 @@ de265_progress_lock::~de265_progress_lock()
 
 void de265_progress_lock::wait_for_progress(int progress)
 {
-  if (mProgress >= progress) {
+  // Fast path: acquire-load pairs with the release-store in set_progress()/
+  // increase_progress() so that everything the signalling thread wrote before
+  // reaching this progress value is visible once we observe it here.
+  if (mProgress.load(std::memory_order_acquire) >= progress) {
     return;
   }
 
   std::unique_lock<std::mutex> lock(mutex);
-  while (mProgress < progress) {
+  while (mProgress.load(std::memory_order_acquire) < progress) {
     cond.wait(lock);
   }
 }
@@ -54,8 +57,8 @@ void de265_progress_lock::set_progress(int progress)
 {
   std::unique_lock<std::mutex> lock(mutex);
 
-  if (progress>mProgress) {
-    mProgress = progress;
+  if (progress > mProgress.load(std::memory_order_relaxed)) {
+    mProgress.store(progress, std::memory_order_release);
 
     cond.notify_all();
   }
@@ -65,13 +68,14 @@ void de265_progress_lock::increase_progress(int progress)
 {
   std::unique_lock<std::mutex> lock(mutex);
 
-  mProgress += progress;
+  mProgress.store(mProgress.load(std::memory_order_relaxed) + progress,
+                  std::memory_order_release);
   cond.notify_all();
 }
 
 int  de265_progress_lock::get_progress() const
 {
-  return mProgress;
+  return mProgress.load(std::memory_order_acquire);
 }
 
 
@@ -89,7 +93,7 @@ void printblks(const thread_pool* pool)
   printf("active threads: %d  queue len: %d\n",pool->num_threads_working,pool->num_tasks);
 
   char *const p = (char *)alloca(w * h * sizeof(char));
-  assert(p != NULL);
+  assert(p != nullptr);
   memset(p,' ',w*h);
 
   for (int i=0;i<pool->num_tasks;i++) {
@@ -173,62 +177,62 @@ static void worker_thread(thread_pool* pool)
 }
 
 
-de265_error start_thread_pool(thread_pool* pool, int num_threads)
+de265_error thread_pool::start(int num_threads_to_start)
 {
   de265_error err = DE265_OK;
 
   // limit number of threads to maximum
 
-  if (num_threads > MAX_THREADS) {
-    num_threads = MAX_THREADS;
+  if (num_threads_to_start > MAX_THREADS) {
+    num_threads_to_start = MAX_THREADS;
     err = DE265_WARNING_NUMBER_OF_THREADS_LIMITED_TO_MAXIMUM;
   }
 
-  pool->num_threads = 0; // will be increased below
+  num_threads = 0; // will be increased below
 
   {
-    std::unique_lock<std::mutex> lock(pool->mutex);
+    std::unique_lock<std::mutex> lock(mutex);
 
-    pool->num_threads_working = 0;
-    pool->stopped = false;
+    num_threads_working = 0;
+    stopped = false;
   }
 
   // start worker threads
 
-  for (int i=0; i<num_threads; i++) {
-    pool->thread[i] = std::thread(worker_thread, pool);
-    pool->num_threads++;
+  for (int i=0; i<num_threads_to_start; i++) {
+    thread[i] = std::thread(worker_thread, this);
+    num_threads++;
   }
 
   return err;
 }
 
 
-void stop_thread_pool(thread_pool* pool)
+void thread_pool::stop()
 {
   {
-    std::unique_lock<std::mutex> lock(pool->mutex);
-    pool->stopped = true;
+    std::unique_lock<std::mutex> lock(mutex);
+    stopped = true;
   }
 
-  pool->cond_var.notify_all();
+  cond_var.notify_all();
 
-  for (int i=0;i<pool->num_threads;i++) {
-    pool->thread[i].join();
+  for (int i=0;i<num_threads;i++) {
+    thread[i].join();
   }
 }
 
 
-void   add_task(thread_pool* pool, thread_task* task)
+void thread_pool::add_task(thread_task* task)
 {
-  std::unique_lock<std::mutex> lock(pool->mutex);
+  std::unique_lock<std::mutex> lock(mutex);
 
-  if (!pool->stopped) {
+  if (!stopped) {
 
-    pool->tasks.push_back(task);
+    tasks.push_back(task);
 
     // wake up one thread
 
-    pool->cond_var.notify_one();
+    cond_var.notify_one();
   }
 }
